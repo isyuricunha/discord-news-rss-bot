@@ -8,7 +8,7 @@ require (
 	github.com/mmcdole/gofeed v1.4.0
 	golang.org/x/net v0.57.0
 	golang.org/x/text v0.40.0
-	modernc.org/sqlite v1.56.0
+	modernc.org/sqlite v1.57.0
 )
 
 require (

@@ -4,8 +4,8 @@ FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS build
 
 WORKDIR /src
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown

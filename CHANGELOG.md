@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.0.3
+
+- Fixed arm64 container images, which shipped an x86-64 binary since v3.0.0 because defaulted `ARG TARGETARCH` values overrode the BuildKit platform injection; every platform now builds with its correct target.
+- Moved the Go toolchain and Docker base image to 1.27.4, clearing GO-2026-6859 in net/http.
+- Updated dependencies to clear GO-2026-6866 and GO-2026-6860 in golang.org/x/net 0.62.0, plus modernc.org/sqlite 1.58.0, github.com/mmcdole/gofeed 1.4.2, golang.org/x/text 0.43.0, and newer CI actions.
+- Rewrote the README with a functional Docker Compose quick start against the public GHCR image.
+- Bumped govulncheck to v1.10.0 in CI after v1.1.4 started crashing inside its vulnerability database client.
+
 ## v3.0.2
 
 - Replaced box-drawing plain-text posts with native Discord rich embeds.

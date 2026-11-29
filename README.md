@@ -1,120 +1,104 @@
-# Discord RSS Bot
+# Discord News RSS Bot
 
-Discord RSS Bot is a small Go service that monitors RSS and Atom feeds and posts new articles to a Discord channel through a webhook. Version 3 is a full Go rewrite focused on safe startup behavior, SQLite migration, bounded concurrency, Discord rate-limit handling, and minimal container/runtime dependencies.
+[![CI](https://github.com/isyuricunha/discord-news-rss-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/isyuricunha/discord-news-rss-bot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/isyuricunha/discord-news-rss-bot)](https://github.com/isyuricunha/discord-news-rss-bot/releases)
+[![License](https://img.shields.io/github/license/isyuricunha/discord-news-rss-bot)](LICENSE)
+
+Discord News RSS Bot is a small Go service that watches RSS and Atom feeds and posts new articles to a Discord channel through a webhook. It stores what it has already posted in SQLite, sends one native rich embed per article, and runs as a single static binary or a minimal non-root container. No bot token is needed: a Discord webhook is the only credential.
+
+![A posted article as it appears in Discord](https://github.com/user-attachments/assets/92fd09d5-cb52-460a-a6a2-61617a434eac)
 
 ## Features
 
-- RSS and Atom parsing with `github.com/mmcdole/gofeed`
-- Legacy feed charset support for UTF-8, ISO-8859-1, and Windows-1252
-- SQLite persistence with the CGO-free `modernc.org/sqlite` driver
-- Duplicate prevention with GUID, normalized link, fallback identity, and v2 legacy hash compatibility
-- Safe initial synchronization; fresh installs skip historical articles by default
-- Discord webhook posting with bounded retries and 429 retry timing from Discord
-- Native Discord rich embeds with clickable titles, category colors, feed images, and timestamps
-- Mandatory `allowed_mentions.parse=[]` on every webhook payload
-- HTTP caching with ETag and Last-Modified
-- Bounded concurrent feed fetching
-- Persistent `health.json` checked by the same binary
-- Graceful SIGINT/SIGTERM shutdown
-- Static Linux builds and a scratch, non-root container image
-- Native Linux systemd and Windows executable support
+- RSS and Atom parsing through `github.com/mmcdole/gofeed`, with UTF-8, ISO-8859-1, and Windows-1252 legacy charset support
+- Duplicate prevention by GUID, normalized link, fallback identity, and compatibility with v2 legacy hashes
+- Native Discord embeds with clickable titles, category accent colors, feed-provided images, and publication timestamps
+- HTTP caching with ETag and Last-Modified, bounded concurrency, and bounded retries that follow Discord 429 timing
+- Mentions disabled on every payload with `allowed_mentions.parse=[]`
+- Safe initial synchronization: fresh installs do not flood the channel with historical articles
+- SQLite persistence with the CGO-free `modernc.org/sqlite` driver and automatic migration from v2 databases
+- A `health.json` file checked by the same binary, with no external healthcheck tooling required
+- Graceful SIGINT/SIGTERM shutdown and structured logging to stdout/stderr through `log/slog`
 
 ## Quick Start With Docker Compose
 
-1. Create `.env` from the example:
+The container image is published to GHCR on every release, is public, and supports `linux/amd64` and `linux/arm64`:
 
-```bash
-cp .env.example .env
+```text
+ghcr.io/isyuricunha/discord-news-rss-bot:latest
 ```
 
-2. Edit `.env` and set `DISCORD_WEBHOOK_URL` to your Discord webhook URL.
+1. In Discord, open the target channel settings, create an **Incoming Webhook**, and copy its URL. The webhook URL is treated as a secret and is redacted from logs.
 
-3. Start the service:
+2. Create a `.env` file next to your `compose.yml`:
+
+```env
+DISCORD_WEBHOOK_URL=replace-with-your-discord-webhook-url
+
+# Optional. Without these, the bot uses its bundled Brazilian news feeds.
+# RSS_FEEDS=https://example.com/rss,https://example.org/feed
+```
+
+3. Create a `compose.yml`:
+
+```yaml
+services:
+  discord-news-rss-bot:
+    image: ghcr.io/isyuricunha/discord-news-rss-bot:latest
+    container_name: discord-news-rss-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - discord-news-rss-bot-data:/app/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+
+volumes:
+  discord-news-rss-bot-data:
+```
+
+4. Start it and watch the first cycle:
 
 ```bash
 docker compose up -d
-docker compose logs -f discord-rss-bot
+docker compose logs -f discord-news-rss-bot
 ```
 
-The default Compose file uses the published image name `isyuricunha/discord-rss-bot:3`, can build locally with `docker compose build`, stores data in a named volume, runs read-only except for `/app/data` and `/tmp`, drops Linux capabilities, and uses the image healthcheck.
+The startup and cycle lines look like this (counts depend on your feeds; a release image stamps its version where a local build prints `dev`):
 
-For bind mounts instead of named volumes, the container user is `65532:65532`:
+```text
+level=INFO msg="Discord RSS bot started" version=dev go=go1.27.4 feeds=25 database=/app/data/posted_hashes.db initial_sync_mode=skip
+level=INFO msg="cycle complete" duration=3.568728262s feeds_attempted=25 feeds_successful=24 feeds_failed=1
+```
+
+`docker compose ps` reports the container as healthy once the built-in healthcheck passes. On the first start, the bot records current entries as already seen and posts nothing, which is expected with the default `INITIAL_SYNC_MODE=skip`. From the next poll onward, only genuinely new articles are posted. To update later:
 
 ```bash
-sudo chown -R 65532:65532 /path/to/discord-rss-bot-data
+docker compose pull && docker compose up -d
+```
+
+The image runs as user `65532:65532` from `scratch`, with its own healthcheck (`/discord-rss-bot healthcheck`) built in. The container writes only to `/app/data` and `/tmp`. If you prefer a bind mount instead of the named volume, give the host directory to that user first:
+
+```bash
+sudo chown -R 65532:65532 /path/to/discord-news-rss-bot-data
 ```
 
 Do not use world-writable permissions for the data directory.
 
-## Webhook Setup
+## Configuring Feeds
 
-In Discord, open the target channel settings, create an Incoming Webhook, and copy its URL into `.env`:
-
-```env
-DISCORD_WEBHOOK_URL=replace-with-your-discord-webhook-url
-```
-
-The webhook URL is treated as a secret. The application redacts it from logs and errors.
-
-## Commands
-
-```bash
-discord-rss-bot              # same as run
-discord-rss-bot run
-discord-rss-bot healthcheck
-discord-rss-bot validate-config
-discord-rss-bot validate-feeds
-discord-rss-bot version
-```
-
-`validate-config` checks configuration without fetching feeds or posting messages. `validate-feeds` fetches configured feeds, does not require a Discord webhook, does not touch SQLite, and returns a non-zero exit code if any configured feed fails. `healthcheck` reads `<RSS_BOT_DATA>/health.json` and opens the SQLite database read-only.
-
-## Configuration
-
-Configuration precedence is:
-
-1. Process environment variables
-2. `RSS_BOT_CONFIG` file values when the file exists
-3. Defaults
-
-The config file format is simple `KEY=VALUE`, with empty lines and comments ignored. Single-quoted and double-quoted values are supported. Shell syntax is not executed.
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `DISCORD_WEBHOOK_URL` | required | Discord webhook URL. |
-| `RSS_BOT_CONFIG` | `/etc/discord-rss-bot/config.env` | Optional config file path. |
-| `RSS_BOT_DATA` | `/var/lib/discord-rss-bot`, `/app/data` in Docker | Data directory. Preferred over `DATA_DIR`. |
-| `DATA_DIR` | unset | Legacy fallback data directory. |
-| `DB_FILE` | `<data>/posted_hashes.db` | Explicit SQLite database path. |
-| `CHECK_INTERVAL` | `300` | Poll interval in seconds or Go duration. |
-| `POST_DELAY` | `3` | Delay between successful Discord posts. |
-| `COOLDOWN_DELAY` | `60` | Final fallback delay when Discord gives no retry time. |
-| `MAX_POST_LENGTH` | `1900` | Compatibility cap for combined user-visible embed text. Discord embed limits are always enforced. |
-| `MAX_CONTENT_LENGTH` | `800` | Max cleaned article summary length inside the embed description. |
-| `FEED_TIMEOUT` | `30` | Per-feed request timeout. |
-| `INITIAL_SYNC_MODE` | `skip` | One of `skip`, `latest`, `backfill`. |
-| `INITIAL_SYNC_MAX_POSTS` | `1` | Max first-seen backfill posts per feed. |
-| `MAX_ENTRIES_PER_FEED` | `20` | Max entries inspected per feed per cycle. |
-| `MAX_POSTS_PER_CYCLE` | `10` | Global post cap per cycle. |
-| `MAX_CONCURRENT_FEEDS` | `5` | Feed fetch concurrency limit. |
-| `POST_RETENTION_DAYS` | `365` | Article record retention; `0` disables deletion. |
-| `MAX_FEED_BYTES` | `10485760` | Max feed response size. |
-| `DISCORD_MAX_RETRIES` | `5` | Retry count after the first Discord attempt. |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
-| `LOG_FORMAT` | `text` | `text` or `json`. |
-| `HEALTH_MAX_AGE` | `0` | `0` derives a limit from `CHECK_INTERVAL`; otherwise seconds or Go duration. |
-
-Deprecated compatibility variables `RSS_BOT_LOGS`, `LOG_FILE`, and `RSS_BOT_PID` are accepted so old environments do not fail validation, but v3 logs only to stdout/stderr and does not manage PID files.
-
-## Feed Configuration
-
-Universal feeds take priority:
+Feed URLs come from the environment (or the config file, see below). A universal list takes priority:
 
 ```env
 RSS_FEEDS=https://example.com/rss,https://example.org/feed
 ```
 
-Category feeds are used when `RSS_FEEDS` is not set:
+Without `RSS_FEEDS`, category variables are used, and each category becomes part of the embed footer:
 
 ```env
 RSS_FEEDS_NEWS=https://g1.globo.com/dynamo/rss2.xml,https://rss.uol.com.br/feed/noticias.xml
@@ -124,89 +108,85 @@ RSS_FEEDS_BUSINESS=https://www.infomoney.com.br/rss/
 RSS_FEEDS_POLITICS=https://www.gazetadopovo.com.br/feed/rss/republica.xml
 ```
 
-If no feeds are configured, the bundled Brazilian defaults are used for general news, politics/conservative, and technology. Duplicate feed URLs are polled once, and category/source metadata is kept for message formatting.
+If no feeds are configured at all, the bot uses its bundled Brazilian defaults:
 
-The bundled defaults are:
-
-- General News: G1, UOL, Band, CNN Brasil, Folha
-- Politics & Conservative: Gazeta do Povo, Jovem Pan, Diario do Poder, Pragmatismo Politico, Conexao Politica, Poder 360, Crusoe, Veja, Metropoles, O Antagonista
+- General news: G1, UOL, Band, CNN Brasil, Folha
+- Politics and conservative: Gazeta do Povo, Jovem Pan, Diario do Poder, Pragmatismo Politico, Conexao Politica, Poder 360, Crusoe, Veja, Metropoles, O Antagonista
 - Technology: Canaltech, Olhar Digital, Tecnoblog, Meio Bit, ShowMeTech, TecMundo, Adrenaline, Hardware.com.br, Tudo Celular, Oficina da Net
 
-Publisher feed URLs can change independently of the bot. Use `discord-rss-bot validate-feeds` after upgrades or when feed failures repeat, and set `RSS_FEEDS` or `RSS_FEEDS_*` when you prefer your own source list.
+Publisher feed URLs change independently of this bot. Run `discord-rss-bot validate-feeds` after upgrades or whenever feed failures repeat; inside the Docker setup, that is `docker compose exec discord-news-rss-bot /discord-rss-bot validate-feeds`. Duplicate URLs are polled once per cycle.
 
-## Discord Message Appearance
+## Configuration
 
-New articles are sent as one native Discord embed per article. The message has no top-level text content and does not include the raw article URL outside the embed, so Discord does not generate a second automatic link preview.
+Configuration precedence: process environment variables, then the file pointed to by `RSS_BOT_CONFIG` (default `/etc/discord-rss-bot/config.env`) when it exists, then defaults. The file is plain `KEY=VALUE` with support for comments and quoted values; shell syntax is not executed. In the suggested Docker setup, configuration happens through the environment; the config file path matters for native installs, and the compose example does not mount one.
 
-Conceptually, each card uses:
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DISCORD_WEBHOOK_URL` | required | Discord webhook URL. |
+| `RSS_BOT_CONFIG` | `/etc/discord-rss-bot/config.env` | Optional config file path. |
+| `RSS_BOT_DATA` | `/var/lib/discord-rss-bot` (native), `/app/data` (container) | Data directory for the database and `health.json`. |
+| `DB_FILE` | `<data>/posted_hashes.db` | Explicit SQLite database path. |
+| `RSS_FEEDS` | unset | Comma-separated universal feed list. Takes priority over categories. |
+| `RSS_FEEDS_*` | bundled defaults | Category lists: `NEWS`, `TECHNOLOGY`, `SPORTS`, `BUSINESS`, `POLITICS`. |
+| `CHECK_INTERVAL` | `300` | Poll interval in seconds or Go duration, for example `300` or `5m`. |
+| `POST_DELAY` | `3` | Delay between successful Discord posts. |
+| `COOLDOWN_DELAY` | `60` | Fallback delay when Discord returns no retry time. |
+| `MAX_POST_LENGTH` | `1900` | Compatibility cap for combined embed text. Discord embed limits are always enforced. |
+| `MAX_CONTENT_LENGTH` | `800` | Max cleaned summary length in the embed description. |
+| `FEED_TIMEOUT` | `30` | Per-feed request timeout. |
+| `INITIAL_SYNC_MODE` | `skip` | First-seen behavior: `skip`, `latest`, or `backfill`. |
+| `INITIAL_SYNC_MAX_POSTS` | `1` | Max backfill posts per feed on first sight. |
+| `MAX_ENTRIES_PER_FEED` | `20` | Max entries inspected per feed per cycle. |
+| `MAX_POSTS_PER_CYCLE` | `10` | Global post cap per cycle. |
+| `MAX_CONCURRENT_FEEDS` | `5` | Feed fetch concurrency limit. |
+| `POST_RETENTION_DAYS` | `365` | Article record retention; `0` disables deletion. |
+| `MAX_FEED_BYTES` | `10485760` | Max accepted feed response size. |
+| `DISCORD_MAX_RETRIES` | `5` | Retries after the first Discord attempt. |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
+| `LOG_FORMAT` | `text` | `text` or `json`. |
+| `HEALTH_MAX_AGE` | `0` | `0` derives a staleness limit from `CHECK_INTERVAL`; otherwise seconds or Go duration. |
 
-```text
-Author:      📰 Source
-Title:       Clickable article title
-Description: Clean concise summary when the feed provides one
-Image:       Article image when exposed by the feed
-Footer:      Category • RSS, or By Author • Category
-Timestamp:   Article publication time when available
-```
-
-Images come only from RSS or Atom metadata such as item images, image enclosures, media extensions, or `<img>` tags already present in feed descriptions/content. The bot does not fetch or scrape article webpages, does not download or rehost images, and does not use external favicon or image proxy services. Source icons are used only when the feed itself exposes a feed image.
+The legacy variables `RSS_BOT_LOGS`, `LOG_FILE`, `RSS_BOT_PID`, and `DATA_DIR` are accepted so old environments keep validating, but v3 logs only to stdout/stderr and does not manage PID files.
 
 ## Initial Synchronization
 
-`INITIAL_SYNC_MODE=skip` is the default. For a feed seen for the first time, the bot fetches current entries, records them as seen, sends no Discord messages, and marks that feed initialized. Adding a new feed to an existing database uses the same per-feed initialization behavior.
+For a feed seen for the first time, the bot records current entries as seen and, depending on `INITIAL_SYNC_MODE`:
 
-`latest` posts only the newest current entry for that feed. `backfill` posts up to `INITIAL_SYNC_MAX_POSTS`, oldest to newest. Both modes still mark the remaining first-seen entries as seen to avoid startup floods.
+- `skip` (default): posts nothing.
+- `latest`: posts only the newest current entry.
+- `backfill`: posts up to `INITIAL_SYNC_MAX_POSTS`, oldest to newest.
 
-During a v2 database upgrade, existing legacy records are used conservatively. Undated historical entries and entries older than the latest legacy post timestamp are skipped during first synchronization.
+All modes mark the remaining first-seen entries as seen, so adding feeds never floods the channel.
 
-## Data Persistence
+## Command Line
 
-The database defaults to `<RSS_BOT_DATA>/posted_hashes.db` to preserve existing deployments. v3 migrates the old Python `posted` table automatically inside a transaction and keeps legacy hashes for duplicate detection.
+| Command | Purpose |
+| --- | --- |
+| `discord-rss-bot` or `discord-rss-bot run` | Run the poller (the container entrypoint). |
+| `discord-rss-bot validate-config` | Check configuration without fetching feeds or posting. |
+| `discord-rss-bot validate-feeds` | Fetch configured feeds; non-zero exit if any feed fails. Does not need a webhook or the database. |
+| `discord-rss-bot healthcheck` | Read `health.json` and query the SQLite database read-only. Used by the container healthcheck. |
+| `discord-rss-bot version` | Print build version, commit, and date. |
 
-The health file is written to `<RSS_BOT_DATA>/health.json` with an atomic temporary-file rename.
+Inside the suggested Docker setup there is no host binary; run commands against the running container instead, for example `docker compose exec discord-news-rss-bot /discord-rss-bot version`.
 
-## Healthcheck
+## What the Bot Does Not Do
 
-The healthcheck fails when:
+- It posts only through a webhook. It cannot read messages, respond to commands, or join servers.
+- It does not fetch or scrape article webpages, download or rehost images, or call external favicon or image proxy services. Images come only from RSS/Atom metadata.
+- It exposes no HTTP management port. It talks only to configured feed URLs and the configured Discord webhook.
 
-- `health.json` is missing or malformed
-- the last completed cycle is stale
-- the SQLite database cannot be opened read-only and queried
-- three or more consecutive cycles had every attempted feed fail
+## Data and Health
 
-Docker uses:
+The SQLite database lives at `<RSS_BOT_DATA>/posted_hashes.db`, and the health file at `<RSS_BOT_DATA>/health.json`, written with an atomic rename. A v2 Python database is migrated automatically inside a transaction, and legacy hashes keep working for duplicate detection.
 
-```dockerfile
-HEALTHCHECK CMD ["/discord-rss-bot", "healthcheck"]
-```
+The healthcheck fails when `health.json` is missing or malformed, the last completed cycle is stale, the SQLite database cannot be opened read-only, or three or more consecutive cycles had every attempted feed fail.
 
-No shell, curl, wget, Python, or external binary is required.
+## Native Installation
 
-## Logs
+### Linux
 
-Logs go to stdout/stderr through `log/slog`. In Docker, use `docker compose logs`. Under systemd, use:
-
-```bash
-journalctl -u discord-rss-bot -f
-```
-
-No application-managed rotating log file is created.
-
-## Upgrade From v2
-
-Read [MIGRATION.md](MIGRATION.md) before upgrading. At minimum:
-
-1. Stop the v2 service or container.
-2. Back up `posted_hashes.db`.
-3. Replace the runtime with the v3 binary or image.
-4. Keep `RSS_BOT_DATA` or `DB_FILE` pointing at the existing database.
-5. Start v3 and check logs plus `discord-rss-bot healthcheck`.
-
-Python, pip, virtual environments, file logging, PID files, logrotate, and DockerSlim are no longer used.
-
-## Native Linux Installation
-
-Build or download the `linux/amd64` or `linux/arm64` release binary, then run:
+Build or download the `linux/amd64` or `linux/arm64` release archive, then run the hardened installer:
 
 ```bash
 sudo scripts/install-linux.sh --binary ./discord-rss-bot --webhook-url "<webhook-url>"
@@ -214,32 +194,32 @@ sudo systemctl start discord-rss-bot
 sudo systemctl status discord-rss-bot
 ```
 
-The installer copies the binary to `/usr/local/bin/discord-rss-bot`, writes `/etc/discord-rss-bot/config.env` with private permissions, installs a hardened systemd service, and uses `/var/lib/discord-rss-bot` for state.
-
-To uninstall:
+The installer copies the binary to `/usr/local/bin/discord-rss-bot`, writes `/etc/discord-rss-bot/config.env` with private permissions, installs a hardened systemd service, and stores state under `/var/lib/discord-rss-bot`. To remove it:
 
 ```bash
-sudo scripts/uninstall-linux.sh
-sudo scripts/uninstall-linux.sh --purge   # also removes config and data
+sudo scripts/uninstall-linux.sh            # keep config and data
+sudo scripts/uninstall-linux.sh --purge    # also remove config and data
 ```
 
-## Windows Usage
+### Windows
 
-Download the `windows/amd64` release archive, extract it, and run directly:
+Download the `windows/amd64` release archive, extract it, and run:
 
 ```powershell
 $env:DISCORD_WEBHOOK_URL="<webhook-url>"
 .\discord-rss-bot.exe run
 ```
 
-For startup registration with built-in Windows Task Scheduler, run PowerShell as Administrator:
+To register a scheduled task with the built-in Windows Task Scheduler, run PowerShell as Administrator:
 
 ```powershell
 .\windows\install.ps1 -WebhookUrl "<webhook-url>" -ExecutablePath .\discord-rss-bot.exe
 Start-ScheduledTask -TaskName DiscordRSSBot
 ```
 
-No Python installation is required.
+## Upgrading From v2
+
+Read [MIGRATION.md](MIGRATION.md) before upgrading. At minimum: stop the v2 service, back up `posted_hashes.db`, replace the runtime with the v3 binary or image, keep `RSS_BOT_DATA` or `DB_FILE` pointing at the existing database, then check the logs and run `discord-rss-bot healthcheck`. Python, pip, virtual environments, file logging, PID files, logrotate, and DockerSlim are no longer used.
 
 ## Build From Source
 
@@ -256,7 +236,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dis
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/discord-rss-bot-windows-amd64.exe ./cmd/discord-rss-bot
 ```
 
-## Testing
+Tests use temporary SQLite databases and httptest servers and do not require real Discord or RSS endpoints:
 
 ```bash
 go vet ./...
@@ -265,36 +245,22 @@ go test -race ./...
 go test -cover ./...
 ```
 
-Tests use temporary SQLite databases and httptest servers. They do not require real Discord or RSS endpoints.
-
-To manually validate configured feeds against the network:
-
-```bash
-discord-rss-bot validate-feeds
-```
-
 ## Troubleshooting
 
-- `DISCORD_WEBHOOK_URL is required`: set the environment variable or put it in `RSS_BOT_CONFIG`.
-- Healthcheck says stale: inspect service logs; the service may be unable to complete cycles.
-- Feed failures repeat: run `discord-rss-bot validate-feeds`, verify the feed URL, timeout, charset, and response size; sensitive URL query values are redacted in logs.
-- No posts after first start: this is expected with `INITIAL_SYNC_MODE=skip`.
-- Bind-mount permission errors: set ownership to UID/GID `65532:65532`.
+- `DISCORD_WEBHOOK_URL is required`: set the environment variable or put it in the config file.
+- Healthcheck reports stale: inspect the service logs; cycles are probably failing to complete.
+- Feed failures repeat: run `discord-rss-bot validate-feeds`, then verify the feed URL, timeout, charset, and response size. Sensitive URL query values are redacted in logs.
+- No posts after the first start: expected with `INITIAL_SYNC_MODE=skip`.
+- Bind-mount permission errors: the container user is `65532:65532`; chown the host directory to that user.
+- Logs: `docker compose logs -f discord-news-rss-bot` in Docker, `journalctl -u discord-rss-bot -f` under systemd.
 
 ## Security Notes
 
-- Discord mentions are always disabled with `allowed_mentions.parse=[]`.
-- RSS text is cleaned so mention-like strings and disruptive Markdown do not control the card presentation.
-- Webhook secrets and sensitive feed URL query values are redacted from application logs.
-- Feed response size, retry loops, post loops, and concurrency are bounded.
-- The production container runs as non-root from `scratch`.
-- Compose drops Linux capabilities and enables `no-new-privileges`.
-- The service exposes no HTTP management port and sends data only to configured feed URLs and the configured Discord webhook.
+- Mentions are always disabled with `allowed_mentions.parse=[]`, and RSS text is cleaned so mention-like strings and disruptive Markdown cannot control the card presentation.
+- Webhook secrets and sensitive feed URL query values are redacted from logs.
+- Feed response size, retry loops, post loops, and concurrency are all bounded.
+- The production container is non-root, built from `scratch`, and the suggested compose file drops capabilities, sets `no-new-privileges`, and mounts the root filesystem read-only.
 
 ## License
 
-The current [LICENSE](LICENSE) file is the source of truth and contains the GNU Affero General Public License v3.0.
-
-## Image:
-
-<img width="453" height="911" alt="image" src="https://github.com/user-attachments/assets/92fd09d5-cb52-460a-a6a2-61617a434eac" />
+Released under the GNU Affero General Public License v3.0. The [LICENSE](LICENSE) file is the source of truth.

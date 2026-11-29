@@ -2,7 +2,7 @@ module github.com/isyuricunha/discord-news-rss-bot
 
 go 1.27
 
-toolchain go1.27.1
+toolchain go1.27.4
 
 require (
 	github.com/mmcdole/gofeed v1.4.2
